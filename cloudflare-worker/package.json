@@ -1,0 +1,11 @@
+{
+  "name": "above-ai-image-generator-worker",
+  "version": "1.0.0",
+  "description": "Secure Cloudflare Worker for ABOVE Concept Living AI Transformation Studio",
+  "main": "worker.js",
+  "type": "module",
+  "scripts": {
+    "deploy": "wrangler deploy",
+    "dev": "wrangler dev"
+  }
+}

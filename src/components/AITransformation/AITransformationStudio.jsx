@@ -3,6 +3,7 @@ import { motion } from 'framer-motion';
 import { Sparkles, Wand2, Eye } from 'lucide-react';
 import ImageUploader from './ImageUploader';
 import TransformationSelector from './TransformationSelector';
+import CustomPromptSection from './CustomPromptSection';
 import TransformationResult from './TransformationResult';
 import { TRANSFORMATION_CATEGORIES } from '../../utils/transformationPrompts';
 import { generateAITransformation } from '../../services/imageTransformationService';
@@ -21,6 +22,7 @@ export default function AITransformationStudio() {
   const [imagePreview, setImagePreview] = useState(null);
   const [imageMeta, setImageMeta] = useState(null);
   const [selectedCategory, setSelectedCategory] = useState(TRANSFORMATION_CATEGORIES[0].id);
+  const [customPrompt, setCustomPrompt] = useState('');
   const [statusStepMessage, setStatusStepMessage] = useState('');
   const [generatedImage, setGeneratedImage] = useState(null);
   const [errorMessage, setErrorMessage] = useState('');
@@ -116,7 +118,7 @@ export default function AITransformationStudio() {
       const result = await generateAITransformation({
         image: imageFile || imagePreview,
         category: selectedCategory,
-        customInstructions: '', // Uses internal architectural preset prompts automatically
+        customInstructions: customPrompt.trim().slice(0, 500),
         onProgressStep: (msg) => setStatusStepMessage(msg),
         signal: controller.signal
       });
@@ -206,12 +208,22 @@ export default function AITransformationStudio() {
                 />
               </div>
 
-              {/* Presets (8 compact cards, no custom notes) */}
+              {/* Presets (8 compact cards) */}
               <div>
                 <TransformationSelector
                   selectedCategory={selectedCategory}
                   onSelectCategory={setSelectedCategory}
                   disabled={state === 'generating'}
+                />
+              </div>
+
+              {/* Optional User Custom Design Instructions (Compact & Collapsible) */}
+              <div>
+                <CustomPromptSection
+                  customPrompt={customPrompt}
+                  onChange={setCustomPrompt}
+                  disabled={state === 'generating'}
+                  selectedCategoryTitle={currentCategory.title}
                 />
               </div>
 

@@ -1,15 +1,13 @@
 import { useState } from 'react';
-import { motion, AnimatePresence } from 'framer-motion';
+import { motion } from 'framer-motion';
 import {
   Download,
-  Mail,
   RefreshCw,
   PlusCircle,
   Sparkles,
   AlertTriangle
 } from 'lucide-react';
 import BeforeAfterSlider from '../BeforeAfterSlider';
-import EmailImageForm from './EmailImageForm';
 
 export default function TransformationResult({
   state, // 'generating' | 'generated' | 'error'
@@ -22,7 +20,6 @@ export default function TransformationResult({
   onReset,
   onRetry
 }) {
-  const [showEmailForm, setShowEmailForm] = useState(false);
   const [downloading, setDownloading] = useState(false);
 
   // Trigger download of generated image
@@ -162,19 +159,10 @@ export default function TransformationResult({
                 type="button"
                 onClick={handleDownload}
                 disabled={downloading}
-                className="btn-outline-green !py-2 !px-3 text-xs inline-flex items-center gap-1.5 flex-1 sm:flex-initial justify-center"
+                className="btn-green !py-2 !px-4 text-xs inline-flex items-center gap-1.5 flex-1 sm:flex-initial justify-center shadow-sm"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>{downloading ? 'Downloading...' : 'Download Image'}</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setShowEmailForm(!showEmailForm)}
-                className="btn-green !py-2 !px-3 text-xs inline-flex items-center gap-1.5 flex-1 sm:flex-initial justify-center"
-              >
-                <Mail className="w-3.5 h-3.5" />
-                <span>Email Image</span>
               </button>
 
               <button
@@ -196,25 +184,6 @@ export default function TransformationResult({
               </button>
             </div>
           </div>
-
-          {/* Collapsible Email Dispatch Form */}
-          <AnimatePresence>
-            {showEmailForm && (
-              <motion.div
-                initial={{ opacity: 0, height: 0 }}
-                animate={{ opacity: 1, height: 'auto' }}
-                exit={{ opacity: 0, height: 0 }}
-                transition={{ duration: 0.25 }}
-                className="overflow-hidden"
-              >
-                <EmailImageForm
-                  imageUrl={generatedImage}
-                  categoryTitle={selectedCategoryObj?.title}
-                  onClose={() => setShowEmailForm(false)}
-                />
-              </motion.div>
-            )}
-          </AnimatePresence>
         </motion.div>
       )}
     </div>

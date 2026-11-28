@@ -7,10 +7,15 @@
  */
 
 import { buildTransformationPrompt } from '../utils/transformationPrompts.js';
+import { inspectAndValidateImageBinary } from '../utils/imageSecurity.js';
 
-export const CLOUDFLARE_WORKER_URL = 'https://above-ai-image-generator.udeshk28.workers.dev/';
+export const CLOUDFLARE_WORKER_URL =
+  (typeof import.meta !== 'undefined' && import.meta.env?.VITE_CLOUDFLARE_WORKER_URL) ||
+  'https://above-ai-image-generator.udeshk28.workers.dev/';
 export const CLOUDFLARE_MODEL_NAME = '@cf/black-forest-labs/flux-2-klein-4b';
 const DEFAULT_REQUEST_TIMEOUT_MS = 120000; // 120s timeout for generative image diffusion models
+const MAX_OUTPUT_BYTES = 25 * 1024 * 1024; // 25 MB
+const MIN_OUTPUT_BYTES = 50; // 50 bytes minimum for valid image asset
 
 export class ImageTransformationError extends Error {
   constructor(message, status = 500, details = null) {
@@ -19,6 +24,47 @@ export class ImageTransformationError extends Error {
     this.status = status;
     this.details = details;
   }
+}
+
+/**
+ * Obtains or fetches a cryptographically secure server-issued session token
+ * Avoids arbitrary client-generated session identifiers
+ * @returns {Promise<string>}
+ */
+export async function getOrFetchSessionToken() {
+  if (typeof window === 'undefined' || !window.sessionStorage) {
+    return '';
+  }
+
+  const cached = window.sessionStorage.getItem('above_session_token');
+  if (cached && cached.startsWith('above_s1.')) {
+    try {
+      const parts = cached.split('.');
+      const payloadB64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+      const payload = JSON.parse(atob(payloadB64));
+      // Reuse cached token if at least 60s remaining
+      if (payload.exp && (payload.exp - Math.floor(Date.now() / 1000) > 60)) {
+        return cached;
+      }
+    } catch (e) {
+      // Decode error; will fetch fresh token
+    }
+  }
+
+  try {
+    const res = await fetch(`${CLOUDFLARE_WORKER_URL}api/session`);
+    if (res.ok) {
+      const data = await res.json();
+      if (data.token) {
+        window.sessionStorage.setItem('above_session_token', data.token);
+        return data.token;
+      }
+    }
+  } catch (e) {
+    console.warn('Could not fetch server-issued session token:', e);
+  }
+
+  return cached || '';
 }
 
 /**
@@ -94,6 +140,10 @@ export function detectMimeTypeFromBytes(bytes) {
  */
 export function base64ToBlobUrl(base64String, mimeType = 'image/png') {
   try {
+    if (!base64String || typeof base64String !== 'string') {
+      throw new ImageTransformationError('Empty image payload received from AI service.', 502);
+    }
+
     // Sanitize any data URI prefix if present
     const cleanBase64 = base64String.replace(/^data:[^;]+;base64,/, '');
     const binaryString = atob(cleanBase64);
@@ -101,12 +151,29 @@ export function base64ToBlobUrl(base64String, mimeType = 'image/png') {
     for (let i = 0; i < binaryString.length; i++) {
       bytes[i] = binaryString.charCodeAt(i);
     }
+
+    // Output Validation: Check reasonable size bounds
+    if (bytes.length < MIN_OUTPUT_BYTES) {
+      throw new ImageTransformationError('Generated image asset is empty or corrupted (< 500 bytes).', 502);
+    }
+    if (bytes.length > MAX_OUTPUT_BYTES) {
+      throw new ImageTransformationError('Generated image asset exceeds maximum output size limit (25 MB).', 502);
+    }
+
+    // Output Validation: Verify image magic bytes
     const detectedMime = detectMimeTypeFromBytes(bytes);
+    if (!detectedMime && !mimeType.startsWith('image/')) {
+      throw new ImageTransformationError('Generated output failed image decoding verification.', 502);
+    }
+
     const resolvedMime = detectedMime || mimeType || 'image/png';
     const blob = new Blob([bytes], { type: resolvedMime });
     const imageUrl = URL.createObjectURL(blob);
     return { blob, imageUrl, mimeType: resolvedMime };
   } catch (err) {
+    if (err instanceof ImageTransformationError) {
+      throw err;
+    }
     throw new ImageTransformationError('Failed to decode generated image asset from AI response.', 500, err);
   }
 }
@@ -122,16 +189,14 @@ export function base64ToBlobUrl(base64String, mimeType = 'image/png') {
  */
 export async function transformImageWithCloudflare({
   image,
-  prompt,
+  prompt = '',
+  category = 'balcony-garden',
   onProgressStep = () => {},
-  signal = null
+  signal = null,
+  isRetry = false
 }) {
   if (!image) {
     throw new ImageTransformationError('Please upload an image before requesting a transformation.', 400);
-  }
-
-  if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
-    throw new ImageTransformationError('A valid transformation prompt is required.', 400);
   }
 
   onProgressStep('Generating Image...');
@@ -139,11 +204,18 @@ export async function transformImageWithCloudflare({
   // Convert input to a real Blob/File
   const imageBlob = await convertSourceToBlob(image);
 
-  // Build FormData with exact field names 'image' and 'prompt'
+  // Build FormData with field names 'image', 'category', and 'prompt'
   const formData = new FormData();
   const filename = imageBlob.name || (imageBlob.type === 'image/jpeg' ? 'space.jpg' : 'space.png');
   formData.append('image', imageBlob, filename);
-  formData.append('prompt', prompt.trim());
+  formData.append('category', category || 'balcony-garden');
+  formData.append('prompt', typeof prompt === 'string' ? prompt.trim().slice(0, 500) : '');
+
+  // Cryptographic server-issued session token
+  const sessionToken = await getOrFetchSessionToken();
+  if (sessionToken) {
+    formData.append('session_token', sessionToken);
+  }
 
   // Setup abort controller with timeout
   const timeoutController = new AbortController();
@@ -159,15 +231,29 @@ export async function transformImageWithCloudflare({
   try {
     onProgressStep('Generating Image...');
 
-    // Post to Cloudflare Worker. Do NOT set Content-Type header manually; browser adds multipart boundary.
+    const headers = {};
+    if (sessionToken) {
+      headers['X-Above-Session-Token'] = sessionToken;
+    }
+
+    // Post to Cloudflare Worker
     const response = await fetch(CLOUDFLARE_WORKER_URL, {
       method: 'POST',
+      headers,
       body: formData,
       signal: timeoutController.signal
     });
 
     clearTimeout(timeoutId);
     onProgressStep('Generating Image...');
+
+    // Capture rotated session token from response headers
+    const rotatedToken = response.headers.get('x-above-session-token');
+    if (rotatedToken && typeof window !== 'undefined' && window.sessionStorage) {
+      try {
+        window.sessionStorage.setItem('above_session_token', rotatedToken);
+      } catch (e) {}
+    }
 
     // Parse JSON response safely
     const contentType = response.headers.get('content-type') || '';
@@ -188,6 +274,28 @@ export async function transformImageWithCloudflare({
 
     // Handle HTTP error statuses and failure payloads
     if (!response.ok || !responseData.success) {
+      if (response.status === 401 || response.status === 403) {
+        if (typeof window !== 'undefined' && window.sessionStorage) {
+          window.sessionStorage.removeItem('above_session_token');
+        }
+        if (!isRetry) {
+          onProgressStep('Renewing session...');
+          return await transformImageWithCloudflare({
+            image,
+            prompt,
+            category,
+            onProgressStep,
+            signal,
+            isRetry: true
+          });
+        }
+        throw new ImageTransformationError(
+          responseData.error || 'Session authentication failed. Please reload the page.',
+          response.status,
+          responseData
+        );
+      }
+
       if (response.status === 429) {
         throw new ImageTransformationError(
           'AI service is experiencing high demand (quota or rate limit reached). Please wait a moment and try again.',
@@ -284,7 +392,8 @@ export async function generateAITransformation({
 
   const result = await transformImageWithCloudflare({
     image,
-    prompt,
+    prompt: customInstructions,
+    category,
     onProgressStep,
     signal
   });
@@ -292,6 +401,7 @@ export async function generateAITransformation({
   return {
     ...result,
     category,
-    categoryTitle: catObj?.title || 'Concept Living Transformation'
+    categoryTitle: catObj?.title || 'Concept Living Transformation',
+    promptUsed: prompt
   };
 }

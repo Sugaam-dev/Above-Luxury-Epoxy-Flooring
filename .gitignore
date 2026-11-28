@@ -31,3 +31,6 @@ Thumbs.db
 *.sw?
 
 AI_TRANSFORMATION_SETUP.md
+
+# Cloudflare
+.wrangler/

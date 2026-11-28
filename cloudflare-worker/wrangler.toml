@@ -1,0 +1,12 @@
+
+name = "above-ai-image-generator"
+main = "worker.js"
+compatibility_date = "2024-05-01"
+
+[vars]
+ENVIRONMENT = "production"
+SAFETY_FAIL_CLOSED = "true"
+ALLOWED_ORIGIN = "https://above-degree.vercel.app"
+
+[ai]
+binding = "AI"
