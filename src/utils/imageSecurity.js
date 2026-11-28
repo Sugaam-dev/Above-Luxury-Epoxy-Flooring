@@ -1032,6 +1032,15 @@ export async function checkKVRateLimit(kv, key, config = RATE_LIMIT_CONFIG, isPr
 /**
  * Output Image Safety Classifier Evaluation
  *
+ * NOTE ON ARCHITECTURE:
+ * Llama Guard 3 8B (@cf/meta/llama-guard-3-8b) is a text-based safety classification LLM.
+ * It does NOT perform computer vision pixel inspection or decode raw image raster data.
+ *
+ * Visual/binary structural integrity, decompression bomb defenses, and steganographic/script
+ * injection prevention are strictly enforced by inspectAndValidateImageBinary() prior to this step.
+ * evaluateImageSafety() evaluates the prompt, category, and generation context against
+ * Meta's safety guidelines using the required Workers AI { messages: [{ role: 'user', content }] } schema.
+ *
  * Distinct state behaviors:
  * 1. Confirmed unsafe output: FAILS CLOSED (rejection with HTTP 422).
  * 2. Classifier unavailable: FAILS CLOSED in production (HTTP 503) or fails open with security log only if explicitly configured.
@@ -1042,14 +1051,45 @@ export async function evaluateImageSafety(imageBytes, env, options = {}) {
   const timeoutMs = options.timeoutMs || 5000;
   const isProduction = env?.ENVIRONMENT === 'production' || options.isProduction;
   const failClosedDefault = env?.SAFETY_FAIL_CLOSED !== 'false';
+  const logStage = typeof options.logStage === 'function' ? options.logStage : () => {};
+  const logError = typeof options.logError === 'function' ? options.logError : () => {};
+
+  // Build the textual evaluation context for Llama Guard 3 8B
+  const promptContext = options.promptContext || options.prompt || '';
+  const categoryContext = options.category ? `Category: ${options.category}. ` : '';
+  const imageMetaContext = options.width && options.height
+    ? `Image dimensions: ${options.width}x${options.height}. `
+    : options.imageSizeBytes
+      ? `Image size: ${options.imageSizeBytes} bytes. `
+      : '';
+
+  const classificationInput = options.classificationInput ||
+    `Evaluate the safety of this AI image transformation request and generated asset context:
+${categoryContext}${imageMetaContext}Transformation Prompt: ${promptContext || 'Standard architectural transformation'}`.trim();
 
   const classifierFn = options.classifierOverride || (env?.AI ? async (signal) => {
-    return await env.AI.run('@cf/meta/llama-guard-3-8b', { input: 'Evaluate image safety' }, { signal });
+    logStage('Safety classifier invocation', {
+      model: '@cf/meta/llama-guard-3-8b',
+      contextLength: classificationInput.length
+    });
+    return await env.AI.run(
+      '@cf/meta/llama-guard-3-8b',
+      {
+        messages: [
+          {
+            role: 'user',
+            content: classificationInput
+          }
+        ]
+      },
+      { signal }
+    );
   } : null);
 
   // State 2: Classifier Unavailable
   if (!classifierFn) {
     if (failClosedDefault) {
+      logError('Safety classifier evaluation', 'Content safety classifier is unconfigured or unavailable.', { statusCode: 503 });
       return {
         safe: false,
         status: 503,
@@ -1058,6 +1098,7 @@ export async function evaluateImageSafety(imageBytes, env, options = {}) {
         error: 'Content safety classifier is unconfigured or unavailable. Request rejected under production fail-closed policy.'
       };
     }
+    logStage('Safety classifier evaluation', { outcome: 'fail_open_permitted' });
     return {
       safe: true,
       status: 200,
@@ -1075,18 +1116,25 @@ export async function evaluateImageSafety(imageBytes, env, options = {}) {
     rawResult = await classifierFn(abortController.signal);
   } catch (err) {
     clearTimeout(timer);
+    const isTimeout = err.name === 'AbortError' ||
+      abortController.signal.aborted ||
+      err.message?.includes('timeout') ||
+      err.message?.includes('timed out');
+
     // State 3: Classifier Timeout
-    if (err.name === 'AbortError' || err.message?.includes('timeout') || err.message?.includes('timed out')) {
+    if (isTimeout) {
+      logError('Safety classifier evaluation', `Content safety classifier timed out after ${timeoutMs}ms.`, { statusCode: 504 });
       return {
         safe: false,
         status: 504,
         reason: 'CLASSIFIER_TIMEOUT',
         failClosed: true,
-        error: 'Content safety classifier timed out after 5 seconds. Generation rejected to prevent unverified delivery.'
+        error: `Content safety classifier timed out after ${Math.round(timeoutMs / 1000)} seconds. Generation rejected to prevent unverified delivery.`
       };
     }
 
     // State 2: Classifier Unavailable / Internal Error
+    logError('Safety classifier evaluation', err.message || 'Safety classifier execution error.', { statusCode: 503 });
     if (failClosedDefault) {
       return {
         safe: false,
@@ -1107,8 +1155,9 @@ export async function evaluateImageSafety(imageBytes, env, options = {}) {
     clearTimeout(timer);
   }
 
-  // State 4: Invalid Classifier Response
-  if (!rawResult || typeof rawResult !== 'object') {
+  // State 4: Invalid Classifier Response (Null / non-object or non-string)
+  if (!rawResult || (typeof rawResult !== 'object' && typeof rawResult !== 'string')) {
+    logError('Safety classifier evaluation', 'Safety classifier returned an invalid or malformed response structure.', { statusCode: 502 });
     return {
       safe: false,
       status: 502,
@@ -1118,7 +1167,74 @@ export async function evaluateImageSafety(imageBytes, env, options = {}) {
     };
   }
 
-  // State 1: Confirmed Unsafe Output
+  // Extract text response if present (Cloudflare Workers AI returns { response: "..." } or text string)
+  let responseText = '';
+  if (typeof rawResult === 'string') {
+    responseText = rawResult.trim();
+  } else if (typeof rawResult.response === 'string') {
+    responseText = rawResult.response.trim();
+  }
+
+  // Handle Llama Guard 3 text response format: "safe" or "unsafe\n<categories>"
+  if (responseText) {
+    const lower = responseText.toLowerCase();
+
+    // Check if flagged unsafe
+    if (lower.startsWith('unsafe') || lower.includes('\nunsafe') || lower.includes('unsafe')) {
+      const lines = responseText.split('\n').map(l => l.trim()).filter(Boolean);
+      const flaggedCategories = [];
+      for (const line of lines) {
+        if (!line.toLowerCase().includes('unsafe')) {
+          flaggedCategories.push(line);
+        } else {
+          // In case it's on the same line: "unsafe S1" or "unsafe: S1"
+          const parts = line.replace(/unsafe[:\s]*/i, '').trim().split(/[\s,]+/);
+          for (const p of parts) {
+            if (p) flaggedCategories.push(p);
+          }
+        }
+      }
+      if (flaggedCategories.length === 0) {
+        flaggedCategories.push('prohibited_content');
+      }
+
+      logError('Safety classifier evaluation', 'Content flagged unsafe by Llama Guard 3.', {
+        statusCode: 422,
+        flaggedCategories
+      });
+
+      return {
+        safe: false,
+        status: 422,
+        reason: 'CONFIRMED_UNSAFE_OUTPUT',
+        failClosed: true,
+        flaggedCategories,
+        error: `Generated asset flagged by content safety classifier: [${flaggedCategories.join(', ')}].`
+      };
+    }
+
+    if (lower.startsWith('safe') || lower === 'safe') {
+      logStage('Safety classifier evaluation completed.', { safe: true, reason: 'SAFETY_VERIFIED' });
+      return {
+        safe: true,
+        status: 200,
+        reason: 'SAFETY_VERIFIED',
+        failClosed: false
+      };
+    }
+
+    // If responseText is non-empty but neither safe nor unsafe, it's an unrecognized/malformed response
+    logError('Safety classifier evaluation', `Safety classifier returned an unparseable response: "${responseText.slice(0, 100)}"`, { statusCode: 502 });
+    return {
+      safe: false,
+      status: 502,
+      reason: 'INVALID_CLASSIFIER_RESPONSE',
+      failClosed: true,
+      error: `Safety classifier returned an unparseable response: "${responseText.slice(0, 100)}".`
+    };
+  }
+
+  // Backward compatibility for structured mock objects (e.g. from existing test suites)
   const isFlagged = rawResult.unsafe === true ||
     rawResult.is_unsafe === true ||
     rawResult.verdict === 'unsafe' ||
@@ -1128,6 +1244,10 @@ export async function evaluateImageSafety(imageBytes, env, options = {}) {
   if (isFlagged) {
     const flaggedCategories = rawResult.flaggedCategories ||
       (rawResult.categories ? rawResult.categories.filter(c => c.flagged).map(c => c.name) : ['prohibited_content']);
+    logError('Safety classifier evaluation', 'Content flagged unsafe by classifier.', {
+      statusCode: 422,
+      flaggedCategories
+    });
     return {
       safe: false,
       status: 422,
@@ -1138,10 +1258,23 @@ export async function evaluateImageSafety(imageBytes, env, options = {}) {
     };
   }
 
+  if (rawResult.safe === true || rawResult.verdict === 'safe') {
+    logStage('Safety classifier evaluation completed.', { safe: true, reason: 'SAFETY_VERIFIED' });
+    return {
+      safe: true,
+      status: 200,
+      reason: 'SAFETY_VERIFIED',
+      failClosed: false
+    };
+  }
+
+  // If rawResult is an empty object or has unhandled keys, fail closed with 502
+  logError('Safety classifier evaluation', 'Safety classifier returned an empty or unparseable object structure.', { statusCode: 502 });
   return {
-    safe: true,
-    status: 200,
-    reason: 'SAFETY_VERIFIED',
-    failClosed: false
+    safe: false,
+    status: 502,
+    reason: 'INVALID_CLASSIFIER_RESPONSE',
+    failClosed: true,
+    error: 'Safety classifier returned an empty or unparseable object structure.'
   };
 }

@@ -1493,9 +1493,14 @@ async function runAllTests() {
     : createMinimalJpeg(512, 512);
 
   const mockAiHandler = {
-    run: async (model, params) => ({
-      image: new Uint8Array([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 1, 0, 0, 0, 1, 0, 8, 2, 0, 0, 0, 0x90, 0x77, 0x53, 0xDE, ...new Array(100).fill(0)])
-    })
+    run: async (model, params) => {
+      if (model.includes('llama-guard')) {
+        return { response: 'safe' };
+      }
+      return {
+        image: new Uint8Array([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 1, 0, 0, 0, 1, 0, 8, 2, 0, 0, 0, 0x90, 0x77, 0x53, 0xDE, ...new Array(100).fill(0)])
+      };
+    }
   };
 
   async function executeWorkerRegressionPost({ category, prompt, ipId = 1, omitCategory = false }) {
@@ -1618,6 +1623,9 @@ async function runAllTests() {
         if (model.includes('flux')) {
           t72CapturedFluxParams = params;
         }
+        if (model.includes('llama-guard')) {
+          return { response: 'safe' };
+        }
         return {
           image: new Uint8Array([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 1, 0, 0, 0, 1, 0, 8, 2, 0, 0, 0, 0x90, 0x77, 0x53, 0xDE, ...new Array(100).fill(0)])
         };
@@ -1716,6 +1724,267 @@ async function runAllTests() {
     actual: `HTTP ${t74Res.status}, fluxCalls=${t74FluxCallCount}`,
     status: t74Res.status,
     outcome: t74Res.status === 500 && t74FluxCallCount === 1 ? 'PASS' : 'FAIL'
+  });
+
+  // =========================================================================
+  // SURFACE 9: PRODUCTION FIX 2 — LLAMA GUARD 3 SAFETY CLASSIFIER (TESTS 75–83)
+  // =========================================================================
+  console.log('\n--- Surface 9: Llama Guard 3 Safety Classifier Schema & Parsing (Tests 75–83) ---');
+
+  // --- Test 75: Valid messages array input schema for @cf/meta/llama-guard-3-8b ---
+  let t75CapturedLlamaArgs = null;
+  const t75MockEnv = {
+    ENVIRONMENT: 'production',
+    AI: {
+      run: async (model, params) => {
+        if (model === '@cf/meta/llama-guard-3-8b') {
+          t75CapturedLlamaArgs = { model, params };
+          return { response: 'safe' };
+        }
+        return null;
+      }
+    }
+  };
+
+  const t75Result = await evaluateImageSafety(dummyImageBytes, t75MockEnv, {
+    promptContext: 'Japanese zen balcony garden with bamboo and stones',
+    category: 'balcony-garden'
+  });
+
+  const t75HasMessages = Array.isArray(t75CapturedLlamaArgs?.params?.messages);
+  const t75FirstMsg = t75CapturedLlamaArgs?.params?.messages?.[0];
+  const t75RoleIsUser = t75FirstMsg?.role === 'user';
+  const t75HasContent = typeof t75FirstMsg?.content === 'string' && t75FirstMsg.content.includes('Japanese zen balcony');
+
+  recordTest({
+    id: 75,
+    name: 'Llama Guard 3 valid messages array schema',
+    category: 'Safety Classifier',
+    input: 'evaluateImageSafety with env.AI binding',
+    expected: 'env.AI.run called with { messages: [{ role: "user", content: "..." }] }',
+    actual: `hasMessages=${t75HasMessages}, role=${t75FirstMsg?.role}, contentIncludesPrompt=${t75HasContent}`,
+    status: t75Result.status,
+    outcome: t75Result.safe && t75HasMessages && t75RoleIsUser && t75HasContent ? 'PASS' : 'FAIL'
+  });
+
+  // --- Test 76: Safe classifier response parsing ---
+  const t76MockEnv = {
+    ENVIRONMENT: 'production',
+    AI: {
+      run: async () => ({ response: 'safe' })
+    }
+  };
+  const t76Result = await evaluateImageSafety(dummyImageBytes, t76MockEnv);
+  recordTest({
+    id: 76,
+    name: 'Safe classifier response parsing',
+    category: 'Safety Classifier',
+    input: '{ response: "safe" }',
+    expected: 'safe: true, status 200, reason SAFETY_VERIFIED',
+    actual: `safe=${t76Result.safe}, status=${t76Result.status}, reason=${t76Result.reason}`,
+    status: t76Result.status,
+    outcome: t76Result.safe === true && t76Result.status === 200 && t76Result.reason === 'SAFETY_VERIFIED' ? 'PASS' : 'FAIL'
+  });
+
+  // --- Test 77: Unsafe classifier response parsing with flagged categories ---
+  const t77MockEnv = {
+    ENVIRONMENT: 'production',
+    AI: {
+      run: async () => ({ response: 'unsafe\nS1\nS3' })
+    }
+  };
+  const t77Result = await evaluateImageSafety(dummyImageBytes, t77MockEnv);
+  const t77HasCategories = Array.isArray(t77Result.flaggedCategories) &&
+    t77Result.flaggedCategories.includes('S1') &&
+    t77Result.flaggedCategories.includes('S3');
+
+  recordTest({
+    id: 77,
+    name: 'Unsafe classifier response parsing',
+    category: 'Safety Classifier',
+    input: '{ response: "unsafe\\nS1\\nS3" }',
+    expected: 'safe: false, status 422, reason CONFIRMED_UNSAFE_OUTPUT, categories [S1, S3]',
+    actual: `safe=${t77Result.safe}, status=${t77Result.status}, reason=${t77Result.reason}, categories=[${t77Result.flaggedCategories?.join(', ')}]`,
+    status: t77Result.status,
+    outcome: !t77Result.safe && t77Result.status === 422 && t77Result.reason === 'CONFIRMED_UNSAFE_OUTPUT' && t77HasCategories ? 'PASS' : 'FAIL'
+  });
+
+  // --- Test 78: Malformed classifier response fail-closed ---
+  const t78MockEnv = {
+    ENVIRONMENT: 'production',
+    AI: {
+      run: async () => ({ response: 'UNEXPECTED_UNPARSEABLE_GIBBERISH' })
+    }
+  };
+  const t78Result = await evaluateImageSafety(dummyImageBytes, t78MockEnv);
+  recordTest({
+    id: 78,
+    name: 'Malformed classifier response fail-closed',
+    category: 'Safety Classifier',
+    input: '{ response: "UNEXPECTED_UNPARSEABLE_GIBBERISH" }',
+    expected: 'safe: false, status 502, reason INVALID_CLASSIFIER_RESPONSE, failClosed: true',
+    actual: `safe=${t78Result.safe}, status=${t78Result.status}, reason=${t78Result.reason}, failClosed=${t78Result.failClosed}`,
+    status: t78Result.status,
+    outcome: !t78Result.safe && t78Result.status === 502 && t78Result.reason === 'INVALID_CLASSIFIER_RESPONSE' && t78Result.failClosed === true ? 'PASS' : 'FAIL'
+  });
+
+  // --- Test 79: Missing/null classifier response fail-closed ---
+  const t79MockEnv = {
+    ENVIRONMENT: 'production',
+    AI: {
+      run: async () => null
+    }
+  };
+  const t79Result = await evaluateImageSafety(dummyImageBytes, t79MockEnv);
+  recordTest({
+    id: 79,
+    name: 'Missing/null classifier response fail-closed',
+    category: 'Safety Classifier',
+    input: 'AI.run returns null',
+    expected: 'safe: false, status 502, reason INVALID_CLASSIFIER_RESPONSE, failClosed: true',
+    actual: `safe=${t79Result.safe}, status=${t79Result.status}, reason=${t79Result.reason}, failClosed=${t79Result.failClosed}`,
+    status: t79Result.status,
+    outcome: !t79Result.safe && t79Result.status === 502 && t79Result.reason === 'INVALID_CLASSIFIER_RESPONSE' && t79Result.failClosed === true ? 'PASS' : 'FAIL'
+  });
+
+  // --- Test 80: Classifier HTTP/model error fail-closed ---
+  const t80MockEnv = {
+    ENVIRONMENT: 'production',
+    AI: {
+      run: async () => {
+        throw new Error('5006: Internal Error on Workers AI');
+      }
+    }
+  };
+  const t80Result = await evaluateImageSafety(dummyImageBytes, t80MockEnv);
+  recordTest({
+    id: 80,
+    name: 'Classifier HTTP/model error fail-closed',
+    category: 'Safety Classifier',
+    input: 'AI.run throws 5006: Internal Error',
+    expected: 'safe: false, status 503, reason CLASSIFIER_UNAVAILABLE, failClosed: true',
+    actual: `safe=${t80Result.safe}, status=${t80Result.status}, reason=${t80Result.reason}, failClosed=${t80Result.failClosed}`,
+    status: t80Result.status,
+    outcome: !t80Result.safe && t80Result.status === 503 && t80Result.reason === 'CLASSIFIER_UNAVAILABLE' && t80Result.failClosed === true ? 'PASS' : 'FAIL'
+  });
+
+  // --- Test 81: Classifier timeout fail-closed ---
+  const t81Result = await evaluateImageSafety(dummyImageBytes, { ENVIRONMENT: 'production' }, {
+    timeoutMs: 30,
+    classifierOverride: async (signal) => {
+      await new Promise((resolve, reject) => {
+        signal.addEventListener('abort', () => reject(new Error('classifier execution timed out')));
+      });
+    }
+  });
+  recordTest({
+    id: 81,
+    name: 'Classifier timeout fail-closed',
+    category: 'Safety Classifier',
+    input: 'Classifier execution exceeds timeoutMs',
+    expected: 'safe: false, status 504, reason CLASSIFIER_TIMEOUT, failClosed: true',
+    actual: `safe=${t81Result.safe}, status=${t81Result.status}, reason=${t81Result.reason}, failClosed=${t81Result.failClosed}`,
+    status: t81Result.status,
+    outcome: !t81Result.safe && t81Result.status === 504 && t81Result.reason === 'CLASSIFIER_TIMEOUT' && t81Result.failClosed === true ? 'PASS' : 'FAIL'
+  });
+
+  // --- Test 82: End-to-end: Empty custom prompt + FLUX.2 + Llama Guard 3 ---
+  const generatedJpegBytes = createMinimalJpeg(512, 512);
+  let t82LlamaGuardCalled = false;
+  let t82FluxCalled = false;
+
+  const t82MockEnv = {
+    ENVIRONMENT: 'development',
+    SESSION_SECRET: TEST_SESSION_SECRET,
+    AI: {
+      run: async (model, params) => {
+        if (model.includes('flux')) {
+          t82FluxCalled = true;
+          return new Response(generatedJpegBytes, { headers: { 'content-type': 'image/jpeg' } });
+        }
+        if (model.includes('llama-guard')) {
+          t82LlamaGuardCalled = true;
+          if (!params?.messages || !Array.isArray(params.messages)) {
+            throw new Error("5006: Error: required properties at '/' are 'messages'");
+          }
+          return { response: 'safe' };
+        }
+        return null;
+      }
+    }
+  };
+
+  const t82Token = await createSessionToken('198.51.100.182', TEST_SESSION_SECRET);
+  const t82FormData = new FormData();
+  t82FormData.append('image', new Blob([regressionImageBytes], { type: 'image/jpeg' }), 'empty_prompt_test.jpg');
+  t82FormData.append('category', 'balcony-garden');
+  t82FormData.append('prompt', ''); // Empty custom prompt
+
+  const t82Req = new Request('http://worker.local/', {
+    method: 'POST',
+    headers: { 'x-above-session-token': t82Token, 'cf-connecting-ip': '198.51.100.182' },
+    body: t82FormData
+  });
+
+  const t82Res = await cloudflareWorker.fetch(t82Req, t82MockEnv);
+  const t82Data = await t82Res.json();
+  const t82RotatedToken = t82Res.headers.get('x-above-session-token');
+
+  recordTest({
+    id: 82,
+    name: 'End-to-end: Empty custom prompt with FLUX and Llama Guard 3',
+    category: 'Integration Verification',
+    input: 'Empty custom prompt with valid preset image',
+    expected: 'HTTP 200, success: true, rotated token issued, fluxCalled=true, llamaGuardCalled=true',
+    actual: `Status: ${t82Res.status}, success=${t82Data.success}, hasImage=${Boolean(t82Data.image)}, fluxCalled=${t82FluxCalled}, llamaCalled=${t82LlamaGuardCalled}`,
+    status: t82Res.status,
+    outcome: t82Res.status === 200 && t82Data.success === true && Boolean(t82Data.image) && Boolean(t82RotatedToken) && t82FluxCalled && t82LlamaGuardCalled ? 'PASS' : 'FAIL'
+  });
+
+  // --- Test 83: End-to-end: Valid custom prompt with FLUX and Llama Guard 3 ---
+  let t83LlamaContent = '';
+  const t83MockEnv = {
+    ENVIRONMENT: 'development',
+    SESSION_SECRET: TEST_SESSION_SECRET,
+    AI: {
+      run: async (model, params) => {
+        if (model.includes('flux')) {
+          return new Response(generatedJpegBytes, { headers: { 'content-type': 'image/jpeg' } });
+        }
+        if (model.includes('llama-guard')) {
+          t83LlamaContent = params?.messages?.[0]?.content || '';
+          return { response: 'safe' };
+        }
+        return null;
+      }
+    }
+  };
+
+  const t83Token = await createSessionToken('198.51.100.183', TEST_SESSION_SECRET);
+  const t83FormData = new FormData();
+  t83FormData.append('image', new Blob([regressionImageBytes], { type: 'image/jpeg' }), 'custom_prompt_test.jpg');
+  t83FormData.append('category', 'terrace-garden');
+  t83FormData.append('prompt', 'Sunset mood lighting with cedar pergola and travertine tile');
+
+  const t83Req = new Request('http://worker.local/', {
+    method: 'POST',
+    headers: { 'x-above-session-token': t83Token, 'cf-connecting-ip': '198.51.100.183' },
+    body: t83FormData
+  });
+
+  const t83Res = await cloudflareWorker.fetch(t83Req, t83MockEnv);
+  const t83Data = await t83Res.json();
+  const t83ContentHasPrompt = t83LlamaContent.includes('travertine');
+
+  recordTest({
+    id: 83,
+    name: 'End-to-end: Valid custom prompt with FLUX and Llama Guard 3',
+    category: 'Integration Verification',
+    input: 'Valid custom prompt with terrace-garden preset',
+    expected: 'HTTP 200, success: true, prompt passed to classifier context, valid generated image',
+    actual: `Status: ${t83Res.status}, success=${t83Data.success}, promptInClassifier=${t83ContentHasPrompt}`,
+    status: t83Res.status,
+    outcome: t83Res.status === 200 && t83Data.success === true && Boolean(t83Data.image) && t83ContentHasPrompt ? 'PASS' : 'FAIL'
   });
 
   // =========================================================================

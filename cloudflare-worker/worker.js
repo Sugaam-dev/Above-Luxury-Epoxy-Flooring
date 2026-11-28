@@ -840,11 +840,27 @@ export default {
       const outMime = outputCheck.valid ? outputCheck.mimeType : 'image/png';
 
       // 15. Image Output Safety Classifier (Module F)
-      const safetyResult = await evaluateImageSafety(outBytes, env);
+      logStage('Safety classifier invocation started.', {
+        classifier: '@cf/meta/llama-guard-3-8b',
+        hasPromptContext: Boolean(finalSecurePrompt)
+      });
+
+      const safetyResult = await evaluateImageSafety(outBytes, env, {
+        promptContext: finalSecurePrompt,
+        category: normalizedCategory,
+        mimeType: outMime,
+        imageSizeBytes: outBytes.length,
+        width: outputCheck?.width,
+        height: outputCheck?.height,
+        logStage,
+        logError
+      });
+
       if (!safetyResult.safe) {
         logError('Generated image validation', safetyResult.error || 'Output failed safety policy.', {
           statusCode: safetyResult.status || 422,
-          reason: safetyResult.reason
+          reason: safetyResult.reason,
+          flaggedCategories: safetyResult.flaggedCategories
         });
         return jsonError(
           safetyResult.error || 'Generated asset failed output safety policy evaluation.',
@@ -857,7 +873,8 @@ export default {
       logStage('Generated image validation completed.', {
         mimeType: outMime,
         bytes: outBytes.length,
-        safe: true
+        safe: true,
+        classifierReason: safetyResult.reason
       });
 
       // 16. Session Token Rotation (Module B)
