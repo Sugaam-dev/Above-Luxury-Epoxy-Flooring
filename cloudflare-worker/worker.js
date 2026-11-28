@@ -363,6 +363,45 @@ function jsonError(message, status = 400, extraHeaders = {}, cors = {}) {
   );
 }
 
+// Structured application logging helpers
+function logStage(stage, details = {}) {
+  try {
+    console.log(JSON.stringify({
+      timestamp: new Date().toISOString(),
+      level: 'info',
+      stage,
+      ...details
+    }));
+  } catch (_) {}
+}
+
+function logError(stage, error, extra = {}) {
+  try {
+    const errorName = error?.name || (typeof error === 'string' ? 'ApplicationError' : 'Error');
+    const rawMsg = typeof error === 'string' ? error : (error?.message || 'Unknown error');
+    // Sanitize any accidentally leaked tokens, secrets, or base64 blobs
+    const sanitizedMsg = String(rawMsg)
+      .replace(/above_s1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, '[REDACTED_SESSION_TOKEN]')
+      .replace(/data:image\/[^;]+;base64,[A-Za-z0-9+/=]+/g, '[REDACTED_BASE64_DATA]')
+      .slice(0, 500);
+
+    const safeStack = error?.stack
+      ? error.stack.split('\n').slice(0, 3).map(s => s.trim()).join(' | ')
+      : null;
+
+    console.error(JSON.stringify({
+      timestamp: new Date().toISOString(),
+      level: 'error',
+      stage,
+      errorName,
+      errorMessage: sanitizedMsg,
+      errorCode: error?.code || extra.statusCode || null,
+      stack: safeStack,
+      ...extra
+    }));
+  } catch (_) {}
+}
+
 // Backward-compatible exports for existing test suites
 export { sanitizePromptAdvanced as sanitizeAndValidateUserPrompt };
 export function verifyImageMagicBytes(bytes) {
@@ -476,8 +515,11 @@ export default {
     // =======================================================================
 
     // 5. Explicit Production Startup & Session Secret Configuration Validation
+    logStage('Request received.', { method: 'POST', pathname, hasIp: !!clientIp });
+
     const sessionSecret = env?.SESSION_SECRET;
     if (!isValidSessionSecret(sessionSecret)) {
+      logError('Configuration validation', 'Invalid or missing SESSION_SECRET.', { statusCode: 500 });
       return jsonError('Server configuration error.', 500, {}, cors);
     }
 
@@ -490,12 +532,14 @@ export default {
     if (sessionToken.startsWith('above_s1.')) {
       const verifyResult = await verifySessionToken(sessionToken, clientIp, sessionSecret);
       if (!verifyResult.valid) {
+        logError('Session authentication', verifyResult.message, { statusCode: verifyResult.status || 401 });
         return jsonError(verifyResult.message, verifyResult.status || 401, {}, cors);
       }
       sessionPayload = verifyResult.payload;
     } else {
       // Cryptographic session tokens are strictly required in production
       if (isProduction) {
+        logError('Session authentication', 'Missing or invalid cryptographic session token.', { statusCode: 401 });
         return jsonError(
           'Missing or invalid cryptographic session token. Please obtain a server-issued token via GET /api/session.',
           401,
@@ -514,6 +558,7 @@ export default {
     // 7. Multi-Tier Rate Limiting (consistent policy via shared helper)
     const rateResult = await enforceRateLimit(env, [sessionRateKey, ipRateKey], isProduction, cors);
     if (!rateResult.allowed) {
+      logError('Rate limiting', 'Rate limit exceeded.', { statusCode: 429 });
       return rateResult.response;
     }
     const rateLimitCheck = rateResult.rateLimitCheck;
@@ -522,6 +567,7 @@ export default {
     const requestId = 'req_' + (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36));
     const concurrencyResult = await acquireSessionConcurrency(env, sessionId, requestId);
     if (!concurrencyResult.acquired) {
+      logError('Concurrency control', 'Concurrent transformation request rejected.', { statusCode: 429 });
       return jsonError(
         'A transformation request is already being processed for this session. Please wait for it to complete.',
         429,
@@ -542,14 +588,16 @@ export default {
         try {
           formData = await request.formData();
         } catch (formErr) {
+          logError('Multipart parsing', formErr, { statusCode: 400 });
           return jsonError('Malformed multipart form-data payload.', 400, {}, cors);
         }
 
         const imageEntry = formData.get('image');
         rawCategory = formData.get('category');
-        rawPrompt = formData.get('prompt') || '';
+        rawPrompt = formData.get('prompt') ?? '';
 
         if (!imageEntry) {
+          logError('Multipart parsing', 'Missing required image payload.', { statusCode: 400 });
           return jsonError('Missing required image payload. Expected "image" file or blob.', 400, {}, cors);
         }
 
@@ -561,32 +609,44 @@ export default {
             for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
             imageBuffer = bytes;
           } else {
+            logError('Multipart parsing', 'Invalid image data URL format.', { statusCode: 400 });
             return jsonError('Invalid image data URL format.', 400, {}, cors);
           }
         } else if (imageEntry instanceof Blob || typeof imageEntry.arrayBuffer === 'function') {
           const ab = await imageEntry.arrayBuffer();
           imageBuffer = new Uint8Array(ab);
         } else {
+          logError('Multipart parsing', 'Unsupported image field type.', { statusCode: 400 });
           return jsonError('Unsupported image field type.', 400, {}, cors);
         }
+
+        logStage('Multipart parsing completed.', {
+          hasImage: true,
+          imageBytes: imageBuffer?.length,
+          category: rawCategory,
+          promptLength: typeof rawPrompt === 'string' ? rawPrompt.length : 0
+        });
       } else if (contentType.includes('application/json')) {
         let body;
         try {
           body = await request.json();
         } catch (jsonErr) {
+          logError('JSON parsing', jsonErr, { statusCode: 400 });
           return jsonError('Malformed JSON payload.', 400, {}, cors);
         }
 
         const { image, category, prompt } = body || {};
         rawCategory = category;
-        rawPrompt = prompt || '';
+        rawPrompt = prompt ?? '';
 
         if (!image || typeof image !== 'string') {
+          logError('JSON parsing', 'Missing required image payload.', { statusCode: 400 });
           return jsonError('Missing required image payload. Expected base64 data URL string.', 400, {}, cors);
         }
 
         const match = image.match(/^data:([^;]+);base64,(.+)$/);
         if (!match) {
+          logError('JSON parsing', 'Invalid image data URL format in JSON.', { statusCode: 400 });
           return jsonError('Invalid image format. Expected data:image/...;base64 payload.', 400, {}, cors);
         }
 
@@ -594,23 +654,46 @@ export default {
         const bytes = new Uint8Array(binary.length);
         for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
         imageBuffer = bytes;
+
+        logStage('Multipart parsing completed.', {
+          hasImage: true,
+          imageBytes: imageBuffer?.length,
+          category: rawCategory,
+          promptLength: typeof rawPrompt === 'string' ? rawPrompt.length : 0
+        });
       } else {
+        logError('Request parsing', 'Unsupported Content-Type.', { statusCode: 400, contentType });
         return jsonError('Unsupported Content-Type. Please use multipart/form-data or application/json.', 400, {}, cors);
       }
 
       // 10. Deep Binary Image Validation
       const imageValidation = inspectAndValidateImageBinary(imageBuffer);
       if (!imageValidation.valid) {
+        logError('Image validation', imageValidation.error, { statusCode: 400 });
         return jsonError(imageValidation.error, 400, {}, cors);
       }
 
+      logStage('Image validation completed.', {
+        mimeType: imageValidation.mimeType,
+        width: imageValidation.width,
+        height: imageValidation.height,
+        bytes: imageBuffer?.length
+      });
+
+      // Session authentication stage confirmation
+      logStage('Session authentication completed.', {
+        sessionId: sessionId ? sessionId.slice(0, 8) + '...' : null
+      });
+
       // 11. Category Allowlist Verification
       if (!rawCategory || typeof rawCategory !== 'string') {
+        logError('Preset/category validation', 'Missing required transformation category preset.', { statusCode: 400 });
         return jsonError('Missing required transformation category preset.', 400, {}, cors);
       }
 
       const normalizedCategory = rawCategory.trim().toLowerCase();
       if (!ALLOWED_CATEGORIES.includes(normalizedCategory)) {
+        logError('Preset/category validation', `Unsupported category preset: "${rawCategory}".`, { statusCode: 400, category: rawCategory });
         return jsonError(
           `Unsupported category preset: "${rawCategory}". Allowed categories: ${ALLOWED_CATEGORIES.join(', ')}.`,
           400,
@@ -619,39 +702,89 @@ export default {
         );
       }
 
+      logStage('Preset/category validation completed.', {
+        category: normalizedCategory,
+        categoryTitle: AUTHORITATIVE_CATEGORIES[normalizedCategory].title
+      });
+
       // 12. Advanced Prompt Sanitization & Multilingual Injection Defense
       const { valid: promptValid, cleanPrompt, error: promptError } = sanitizePromptAdvanced(rawPrompt);
       if (!promptValid) {
+        logError('Prompt validation', promptError, { statusCode: 400 });
         return jsonError(promptError, 400, {}, cors);
       }
 
       // 13. Secure Multi-Layer Prompt Construction
       const finalSecurePrompt = buildSecureTransformationPrompt(normalizedCategory, cleanPrompt);
+      logStage('Trusted prompt construction completed.', {
+        category: normalizedCategory,
+        promptLength: finalSecurePrompt.length,
+        hasCustomPrompt: Boolean(cleanPrompt && cleanPrompt.length > 0)
+      });
 
       // 14. Model Inference Execution with 90s Timeout
       if (!env?.AI) {
+        logError('Workers AI invocation', 'Cloudflare Workers AI binding (env.AI) is unconfigured.', { statusCode: 503 });
         return jsonError('Cloudflare Workers AI binding (env.AI) is unconfigured on this environment.', 503, {}, cors);
       }
+
+      logStage('Workers AI invocation started.', { model: '@cf/black-forest-labs/flux-2-klein-4b' });
 
       const timeoutPromise = new Promise((_, reject) => {
         setTimeout(() => reject(new Error('Generation request timed out after 90 seconds.')), 90000);
       });
 
-      const modelPromise = env.AI.run('@cf/black-forest-labs/flux-2-klein-4b', {
-        image: Array.from(imageBuffer),
-        prompt: finalSecurePrompt
-      });
+      const invokeModel = async () => {
+        // FLUX.2 Klein 4B expects multipart form data with prompt and input image
+        const aiFormData = new FormData();
+        aiFormData.append('prompt', finalSecurePrompt);
+        if (imageBuffer && imageBuffer.length > 0) {
+          const imageBlob = new Blob([imageBuffer], { type: imageValidation?.mimeType || 'image/jpeg' });
+          aiFormData.append('input_image_0', imageBlob, 'space.jpg');
+          aiFormData.append('image', imageBlob, 'space.jpg');
+        }
 
-      const modelResult = await Promise.race([modelPromise, timeoutPromise]);
+        const formResponse = new Response(aiFormData);
+
+        try {
+          // Primary invocation: multipart form-data stream for FLUX.2
+          return await env.AI.run('@cf/black-forest-labs/flux-2-klein-4b', {
+            multipart: {
+              body: formResponse.body,
+              headers: {
+                'content-type': formResponse.headers.get('content-type')
+              }
+            }
+          });
+        } catch (multipartErr) {
+          // Fallback: direct object schema for backward compatibility with test mocks or legacy runners
+          try {
+            return await env.AI.run('@cf/black-forest-labs/flux-2-klein-4b', {
+              prompt: finalSecurePrompt,
+              image: Array.from(imageBuffer)
+            });
+          } catch (objErr) {
+            throw new Error(`Workers AI invocation failed (multipart: ${multipartErr?.message || multipartErr}; fallback: ${objErr?.message || objErr})`);
+          }
+        }
+      };
+
+      const modelResult = await Promise.race([invokeModel(), timeoutPromise]);
 
       if (!modelResult) {
+        logError('Workers AI invocation', 'AI model returned an empty response.', { statusCode: 502 });
         return jsonError('AI model returned an empty response.', 502, {}, cors);
       }
 
       let outBase64 = null;
       let outBytes = null;
 
-      if (modelResult.image) {
+      if (typeof modelResult === 'string') {
+        outBase64 = modelResult.replace(/^data:[^;]+;base64,/, '');
+        const binary = atob(outBase64);
+        outBytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) outBytes[i] = binary.charCodeAt(i);
+      } else if (modelResult.image) {
         if (typeof modelResult.image === 'string') {
           outBase64 = modelResult.image.replace(/^data:[^;]+;base64,/, '');
           const binary = atob(outBase64);
@@ -669,11 +802,44 @@ export default {
         let binary = '';
         for (let i = 0; i < outBytes.length; i++) binary += String.fromCharCode(outBytes[i]);
         outBase64 = btoa(binary);
+      } else if (modelResult instanceof ArrayBuffer || ArrayBuffer.isView(modelResult)) {
+        outBytes = new Uint8Array(modelResult);
+        let binary = '';
+        for (let i = 0; i < outBytes.length; i++) binary += String.fromCharCode(outBytes[i]);
+        outBase64 = btoa(binary);
+      } else if (modelResult instanceof ReadableStream || (typeof modelResult.getReader === 'function')) {
+        const reader = modelResult.getReader();
+        const chunks = [];
+        let totalLen = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          chunks.push(value);
+          totalLen += value.length;
+        }
+        outBytes = new Uint8Array(totalLen);
+        let offset = 0;
+        for (const chunk of chunks) {
+          outBytes.set(chunk, offset);
+          offset += chunk.length;
+        }
+        let binary = '';
+        for (let i = 0; i < outBytes.length; i++) binary += String.fromCharCode(outBytes[i]);
+        outBase64 = btoa(binary);
       }
 
       if (!outBase64 || !outBytes || outBytes.length < 50) {
+        logError('Workers AI invocation', 'AI model failed to generate a valid image asset (< 50 bytes).', {
+          statusCode: 502,
+          bytes: outBytes?.length || 0
+        });
         return jsonError('AI model failed to generate a valid image asset. Please try again.', 502, {}, cors);
       }
+
+      logStage('Workers AI invocation completed.', {
+        model: '@cf/black-forest-labs/flux-2-klein-4b',
+        outputBytes: outBytes.length
+      });
 
       // Output structural validation
       const outputCheck = inspectAndValidateImageBinary(outBytes);
@@ -682,6 +848,10 @@ export default {
       // 15. Image Output Safety Classifier (Module F)
       const safetyResult = await evaluateImageSafety(outBytes, env);
       if (!safetyResult.safe) {
+        logError('Generated image validation', safetyResult.error || 'Output failed safety policy.', {
+          statusCode: safetyResult.status || 422,
+          reason: safetyResult.reason
+        });
         return jsonError(
           safetyResult.error || 'Generated asset failed output safety policy evaluation.',
           safetyResult.status || 422,
@@ -689,6 +859,12 @@ export default {
           cors
         );
       }
+
+      logStage('Generated image validation completed.', {
+        mimeType: outMime,
+        bytes: outBytes.length,
+        safe: true
+      });
 
       // 16. Session Token Rotation (Module B)
       const rotatedSessionToken = await rotateSessionToken(sessionPayload, clientIp, sessionSecret);
@@ -718,6 +894,8 @@ export default {
       const clientMessage = isTimeout
         ? 'The transformation request timed out. AI generation took too long to complete. Please retry.'
         : 'An error occurred while generating your transformation. Please try again.';
+
+      logError('Request processing', err, { statusCode, isTimeout });
 
       return jsonError(clientMessage, statusCode, {}, cors);
     } finally {

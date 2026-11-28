@@ -1481,6 +1481,134 @@ async function runAllTests() {
   });
 
   // =========================================================================
+  // PRODUCTION REGRESSION: OPTIONAL PROMPTS & CATEGORY HANDLING (TESTS 66–71)
+  // =========================================================================
+  console.log('\n======================================================================');
+  console.log('--- PRODUCTION REGRESSION: OPTIONAL PROMPTS & CATEGORIES (TESTS 66–71) ---');
+  console.log('======================================================================');
+
+  const regressionImagePath = path.join('public', 'images', 'balcony_garden_hero.jpg');
+  const regressionImageBytes = fs.existsSync(regressionImagePath)
+    ? fs.readFileSync(regressionImagePath)
+    : createMinimalJpeg(512, 512);
+
+  const mockAiHandler = {
+    run: async (model, params) => ({
+      image: new Uint8Array([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 1, 0, 0, 0, 1, 0, 8, 2, 0, 0, 0, 0x90, 0x77, 0x53, 0xDE, ...new Array(100).fill(0)])
+    })
+  };
+
+  async function executeWorkerRegressionPost({ category, prompt, ipId = 1, omitCategory = false }) {
+    const clientIp = `198.51.100.${ipId}`;
+    const token = await createSessionToken(clientIp, TEST_SESSION_SECRET);
+    const fd = new FormData();
+    fd.append('image', new Blob([regressionImageBytes], { type: 'image/jpeg' }), 'space.jpg');
+    if (!omitCategory && category !== null && category !== undefined) {
+      fd.append('category', category);
+    }
+    if (prompt !== undefined && prompt !== null) {
+      fd.append('prompt', prompt);
+    }
+
+    const req = new Request('http://worker.local/', {
+      method: 'POST',
+      headers: {
+        'x-above-session-token': token,
+        'cf-connecting-ip': clientIp
+      },
+      body: fd
+    });
+
+    const env = {
+      ENVIRONMENT: 'development',
+      SESSION_SECRET: TEST_SESSION_SECRET,
+      AI: mockAiHandler
+    };
+
+    const res = await cloudflareWorker.fetch(req, env);
+    const data = await res.json().catch(() => ({}));
+    return { res, data };
+  }
+
+  // --- Test 66: Empty Custom Prompt ---
+  const t66 = await executeWorkerRegressionPost({ category: 'balcony-garden', prompt: '', ipId: 101 });
+  recordTest({
+    id: 66,
+    name: 'Empty custom prompt',
+    category: 'Regression Verification',
+    input: 'category="balcony-garden", prompt=""',
+    expected: 'HTTP 200, success=true, valid image generated from trusted preset instructions',
+    actual: `HTTP ${t66.res.status}, success=${t66.data?.success}`,
+    status: t66.res.status,
+    outcome: t66.res.status === 200 && t66.data?.success === true ? 'PASS' : 'FAIL'
+  });
+
+  // --- Test 67: Whitespace-Only Custom Prompt ---
+  const t67 = await executeWorkerRegressionPost({ category: 'balcony-garden', prompt: '   \t  \n  ', ipId: 102 });
+  recordTest({
+    id: 67,
+    name: 'Whitespace-only custom prompt',
+    category: 'Regression Verification',
+    input: 'category="balcony-garden", prompt="   \\t  \\n  "',
+    expected: 'HTTP 200, success=true, sanitized to clean empty prompt with trusted preset instructions',
+    actual: `HTTP ${t67.res.status}, success=${t67.data?.success}`,
+    status: t67.res.status,
+    outcome: t67.res.status === 200 && t67.data?.success === true ? 'PASS' : 'FAIL'
+  });
+
+  // --- Test 68: Valid Custom Prompt ---
+  const t68 = await executeWorkerRegressionPost({ category: 'balcony-garden', prompt: 'Warm teak wood decking and ambient lanterns', ipId: 103 });
+  recordTest({
+    id: 68,
+    name: 'Valid custom prompt',
+    category: 'Regression Verification',
+    input: 'category="balcony-garden", prompt="Warm teak wood decking and ambient lanterns"',
+    expected: 'HTTP 200, success=true, preferences sandboxed within trusted system boundary',
+    actual: `HTTP ${t68.res.status}, success=${t68.data?.success}`,
+    status: t68.res.status,
+    outcome: t68.res.status === 200 && t68.data?.success === true ? 'PASS' : 'FAIL'
+  });
+
+  // --- Test 69: Missing Category ---
+  const t69 = await executeWorkerRegressionPost({ prompt: '', omitCategory: true, ipId: 104 });
+  recordTest({
+    id: 69,
+    name: 'Missing category',
+    category: 'Regression Verification',
+    input: 'No category form field',
+    expected: 'HTTP 400 Bad Request, explicit error explaining category preset is required',
+    actual: `HTTP ${t69.res.status}: ${t69.data?.error}`,
+    status: t69.res.status,
+    outcome: t69.res.status === 400 && t69.data?.error?.includes('Missing required transformation category preset') ? 'PASS' : 'FAIL'
+  });
+
+  // --- Test 70: Invalid Category ---
+  const t70 = await executeWorkerRegressionPost({ category: 'unsupported-outer-space-theme', prompt: '', ipId: 105 });
+  recordTest({
+    id: 70,
+    name: 'Invalid category',
+    category: 'Regression Verification',
+    input: 'category="unsupported-outer-space-theme"',
+    expected: 'HTTP 400 Bad Request, explicit error explaining allowed categories',
+    actual: `HTTP ${t70.res.status}: ${t70.data?.error}`,
+    status: t70.res.status,
+    outcome: t70.res.status === 400 && t70.data?.error?.includes('Unsupported category preset') ? 'PASS' : 'FAIL'
+  });
+
+  // --- Test 71: Valid Image and Preset Full Pipeline ---
+  const t71 = await executeWorkerRegressionPost({ category: 'terrace-garden', prompt: '', ipId: 106 });
+  recordTest({
+    id: 71,
+    name: 'Valid image and preset after navigating through all transformation steps',
+    category: 'Regression Verification',
+    input: 'Valid photograph + terrace-garden preset + empty optional prompt',
+    expected: 'HTTP 200, categoryTitle matches Terrace Garden Transformation, valid base64 image',
+    actual: `HTTP ${t71.res.status}, categoryTitle="${t71.data?.categoryTitle}", hasImage=${Boolean(t71.data?.image)}`,
+    status: t71.res.status,
+    outcome: t71.res.status === 200 && t71.data?.categoryTitle === 'Terrace Garden Transformation' && Boolean(t71.data?.image) ? 'PASS' : 'FAIL'
+  });
+
+  // =========================================================================
   // LIVE CLOUDFLARE WORKERS AI REGRESSION TESTING
   // =========================================================================
   console.log('\n======================================================================');

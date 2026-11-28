@@ -10,3 +10,7 @@ ALLOWED_ORIGIN = "https://above-degree.vercel.app"
 
 [ai]
 binding = "AI"
+
+[observability.logs]
+enabled = true
+invocation_logs = true
