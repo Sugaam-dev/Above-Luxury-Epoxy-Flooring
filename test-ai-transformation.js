@@ -1608,6 +1608,116 @@ async function runAllTests() {
     outcome: t71.res.status === 200 && t71.data?.categoryTitle === 'Terrace Garden Transformation' && Boolean(t71.data?.image) ? 'PASS' : 'FAIL'
   });
 
+  // --- Test 72: FLUX.2 Klein 4B Exact Multipart Structure Verification ---
+  let t72CapturedFluxParams = null;
+  const t72MockEnv = {
+    ENVIRONMENT: 'development',
+    SESSION_SECRET: TEST_SESSION_SECRET,
+    AI: {
+      run: async (model, params) => {
+        if (model.includes('flux')) {
+          t72CapturedFluxParams = params;
+        }
+        return {
+          image: new Uint8Array([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 1, 0, 0, 0, 1, 0, 8, 2, 0, 0, 0, 0x90, 0x77, 0x53, 0xDE, ...new Array(100).fill(0)])
+        };
+      }
+    }
+  };
+
+  const t72Token = await createSessionToken('198.51.100.107', TEST_SESSION_SECRET);
+  const t72FormData = new FormData();
+  t72FormData.append('image', new Blob([regressionImageBytes], { type: 'image/jpeg' }), 'space.jpg');
+  t72FormData.append('category', 'balcony-garden');
+  t72FormData.append('prompt', '');
+
+  const t72Req = new Request('http://worker.local/', {
+    method: 'POST',
+    headers: { 'x-above-session-token': t72Token, 'cf-connecting-ip': '198.51.100.107' },
+    body: t72FormData
+  });
+
+  const t72Res = await cloudflareWorker.fetch(t72Req, t72MockEnv);
+  const t72HasMultipart = Boolean(t72CapturedFluxParams?.multipart);
+  const t72IsStream = t72CapturedFluxParams?.multipart?.body instanceof ReadableStream;
+  const t72ContentType = t72CapturedFluxParams?.multipart?.contentType || '';
+  const t72HasBoundary = t72ContentType.includes('multipart/form-data') && t72ContentType.includes('boundary=');
+  const t72HasNoHeadersKey = !('headers' in (t72CapturedFluxParams?.multipart || {}));
+
+  recordTest({
+    id: 72,
+    name: 'FLUX.2 Klein 4B exact multipart structure verification',
+    category: 'Regression Verification',
+    input: 'Inspect env.AI.run parameters passed to FLUX model',
+    expected: 'multipart.body is ReadableStream, multipart.contentType contains boundary, no headers wrapper',
+    actual: `hasMultipart=${t72HasMultipart}, isStream=${t72IsStream}, hasBoundary=${t72HasBoundary}, noHeadersKey=${t72HasNoHeadersKey}`,
+    status: t72Res.status,
+    outcome: t72HasMultipart && t72IsStream && t72HasBoundary && t72HasNoHeadersKey ? 'PASS' : 'FAIL'
+  });
+
+  // --- Test 73: FLUX.2 Form Fields & MIME Type Preservation ---
+  const t73FormResponse = new Response(t72CapturedFluxParams.multipart.body, {
+    headers: { 'content-type': t72CapturedFluxParams.multipart.contentType }
+  });
+  const t73ParsedForm = await t73FormResponse.formData();
+  const t73HasInputImage0 = t73ParsedForm.has('input_image_0');
+  const t73ImageBlob = t73ParsedForm.get('input_image_0');
+  const t73ImageMimeCorrect = t73ImageBlob?.type === 'image/jpeg';
+  const t73PromptVal = t73ParsedForm.get('prompt') || '';
+  const t73PromptHasPresetDirectives = t73PromptVal.includes('Balcony Garden Transformation') &&
+    t73PromptVal.includes('You are an internationally acclaimed architect');
+
+  recordTest({
+    id: 73,
+    name: 'FLUX.2 form fields and MIME type preservation',
+    category: 'Regression Verification',
+    input: 'Inspect serialized FormData from multipart stream',
+    expected: 'Field is input_image_0 with image/jpeg MIME type, and prompt has authoritative category instructions',
+    actual: `hasInputImage0=${t73HasInputImage0}, mime=${t73ImageBlob?.type}, hasPresetDirectives=${t73PromptHasPresetDirectives}`,
+    status: 200,
+    outcome: t73HasInputImage0 && t73ImageMimeCorrect && t73PromptHasPresetDirectives ? 'PASS' : 'FAIL'
+  });
+
+  // --- Test 74: Verified Absence of Object-Schema Fallback on Model Error ---
+  let t74FluxCallCount = 0;
+  const t74MockEnv = {
+    ENVIRONMENT: 'development',
+    SESSION_SECRET: TEST_SESSION_SECRET,
+    AI: {
+      run: async (model) => {
+        if (model.includes('flux')) {
+          t74FluxCallCount++;
+          throw new Error('Simulated upstream Workers AI GPU allocation error');
+        }
+        return { safe: true };
+      }
+    }
+  };
+
+  const t74Token = await createSessionToken('198.51.100.108', TEST_SESSION_SECRET);
+  const t74FormData = new FormData();
+  t74FormData.append('image', new Blob([regressionImageBytes], { type: 'image/jpeg' }), 'space.jpg');
+  t74FormData.append('category', 'balcony-garden');
+  t74FormData.append('prompt', 'Modern teak wood finish');
+
+  const t74Req = new Request('http://worker.local/', {
+    method: 'POST',
+    headers: { 'x-above-session-token': t74Token, 'cf-connecting-ip': '198.51.100.108' },
+    body: t74FormData
+  });
+
+  const t74Res = await cloudflareWorker.fetch(t74Req, t74MockEnv);
+  recordTest({
+    id: 74,
+    name: 'Absence of object-schema fallback on model error',
+    category: 'Regression Verification',
+    input: 'env.AI.run throws upstream error',
+    expected: 'Exact 1 call made, no retry with invalid {image, prompt} object schema, HTTP 500 returned',
+    actual: `HTTP ${t74Res.status}, fluxCalls=${t74FluxCallCount}`,
+    status: t74Res.status,
+    outcome: t74Res.status === 500 && t74FluxCallCount === 1 ? 'PASS' : 'FAIL'
+  });
+
   // =========================================================================
   // LIVE CLOUDFLARE WORKERS AI REGRESSION TESTING
   // =========================================================================

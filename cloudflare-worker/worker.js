@@ -735,37 +735,31 @@ export default {
       });
 
       const invokeModel = async () => {
-        // FLUX.2 Klein 4B expects multipart form data with prompt and input image
-        const aiFormData = new FormData();
-        aiFormData.append('prompt', finalSecurePrompt);
-        if (imageBuffer && imageBuffer.length > 0) {
-          const imageBlob = new Blob([imageBuffer], { type: imageValidation?.mimeType || 'image/jpeg' });
-          aiFormData.append('input_image_0', imageBlob, 'space.jpg');
-          aiFormData.append('image', imageBlob, 'space.jpg');
-        }
+        // FLUX.2 Klein 4B requires multipart form data with prompt and input_image_0
+        const form = new FormData();
+        form.append('prompt', finalSecurePrompt);
 
-        const formResponse = new Response(aiFormData);
+        const imageMimeType = imageValidation?.mimeType || 'image/jpeg';
+        const imageBlob = new Blob([imageBuffer], { type: imageMimeType });
+        form.append('input_image_0', imageBlob);
+
+        const formResponse = new Response(form);
+        const formStream = formResponse.body;
+        const formContentType = formResponse.headers.get('content-type');
 
         try {
-          // Primary invocation: multipart form-data stream for FLUX.2
           return await env.AI.run('@cf/black-forest-labs/flux-2-klein-4b', {
             multipart: {
-              body: formResponse.body,
-              headers: {
-                'content-type': formResponse.headers.get('content-type')
-              }
+              body: formStream,
+              contentType: formContentType
             }
           });
-        } catch (multipartErr) {
-          // Fallback: direct object schema for backward compatibility with test mocks or legacy runners
-          try {
-            return await env.AI.run('@cf/black-forest-labs/flux-2-klein-4b', {
-              prompt: finalSecurePrompt,
-              image: Array.from(imageBuffer)
-            });
-          } catch (objErr) {
-            throw new Error(`Workers AI invocation failed (multipart: ${multipartErr?.message || multipartErr}; fallback: ${objErr?.message || objErr})`);
-          }
+        } catch (modelErr) {
+          logError('Workers AI invocation', modelErr, {
+            model: '@cf/black-forest-labs/flux-2-klein-4b',
+            hasContentType: Boolean(formContentType)
+          });
+          throw modelErr;
         }
       };
 
