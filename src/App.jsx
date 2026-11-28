@@ -3,6 +3,7 @@ import Navbar from './components/Navbar';
 import Hero from './components/Hero';
 import AITransformationStudio from './components/AITransformation/AITransformationStudio';
 import LandscapesSection from './components/LandscapesSection';
+import CommercialSection from './components/CommercialSection';
 import SurfacesSection from './components/SurfacesSection';
 import HypercareSection from './components/HypercareSection';
 import TestimonialsSection from './components/TestimonialsSection';
@@ -19,6 +20,7 @@ export default function App() {
         <Hero />
         <AITransformationStudio />
         <LandscapesSection />
+        <CommercialSection />
         <SurfacesSection />
         <HypercareSection />
         <TestimonialsSection />

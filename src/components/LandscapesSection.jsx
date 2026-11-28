@@ -1,5 +1,4 @@
 import { motion } from 'framer-motion';
-import BeforeAfterSlider from './BeforeAfterSlider';
 import ScrollableGalleryFrame from './ScrollableGalleryFrame';
 
 const fu = (d = 0) => ({
@@ -54,21 +53,6 @@ const SERVICES = [
   },
 ];
 
-// Landscape "before": concrete grey slab
-const BEFORE_BG = `
-  linear-gradient(170deg, rgba(100,100,110,0.95) 0%, rgba(140,140,150,0.9) 50%, rgba(90,90,100,0.95) 100%),
-  repeating-linear-gradient(0deg, transparent, transparent 29px, rgba(255,255,255,0.04) 30px),
-  repeating-linear-gradient(90deg, transparent, transparent 29px, rgba(255,255,255,0.04) 30px)
-`;
-
-// Landscape "after": lush garden
-const AFTER_BG = `
-  radial-gradient(ellipse at 30% 20%, rgba(27,94,32,0.9) 0%, rgba(46,125,50,0.7) 40%, rgba(81,162,52,0.6) 70%, transparent 100%),
-  radial-gradient(ellipse at 70% 80%, rgba(33,150,60,0.8) 0%, rgba(56,142,60,0.6) 50%, transparent 80%),
-  radial-gradient(ellipse at 50% 50%, rgba(100,190,80,0.3) 0%, transparent 70%),
-  linear-gradient(160deg, #0d2010 0%, #1B5E20 40%, #2E7D32 70%, #388E3C 100%)
-`;
-
 export default function LandscapesSection() {
   return (
     <section id="landscapes" className="relative bg-cream section-offset">
@@ -119,8 +103,8 @@ export default function LandscapesSection() {
               </motion.div>
             </div>
 
-            {/* Right: scrollable iframe gallery + before/after slider + architectural sketch overlay */}
-            <div className="space-y-6">
+            {/* Right: verified project gallery */}
+            <div className="w-full">
               {/* Real Project Gallery (Scrollable Frame) */}
               <motion.div {...fu(0.08)}>
                 <ScrollableGalleryFrame
@@ -144,20 +128,6 @@ export default function LandscapesSection() {
                     }
                   ]}
                 />
-              </motion.div>
-
-              <motion.div {...fu(0.12)}>
-                <BeforeAfterSlider
-                  beforeBg={BEFORE_BG}
-                  afterBg={AFTER_BG}
-                  beforeLabel="Before"
-                  afterLabel="After ABOVE°"
-                  height="clamp(240px, 30vw, 320px)"
-                  className="shadow-xl"
-                />
-                <p className="font-ui text-[10px] tracking-[0.2em] uppercase text-ash mt-2 text-center">
-                  ← Drag slider to reveal the green transformation
-                </p>
               </motion.div>
             </div>
           </div>

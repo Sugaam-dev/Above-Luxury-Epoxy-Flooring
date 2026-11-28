@@ -28,6 +28,55 @@ export default function BeforeAfterSlider({
     setPos(clamp(((clientX - rect.left) / rect.width) * 100, 2, 98));
   }, []);
 
+  // Window event listeners for seamless touch/mouse dragging even outside container bounds
+  useEffect(() => {
+    const handleGlobalMove = (e) => {
+      if (!isDragging.current) return;
+      const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+      updatePos(clientX);
+    };
+
+    const handleGlobalEnd = () => {
+      isDragging.current = false;
+    };
+
+    window.addEventListener('mousemove', handleGlobalMove, { passive: true });
+    window.addEventListener('mouseup', handleGlobalEnd);
+    window.addEventListener('touchmove', handleGlobalMove, { passive: true });
+    window.addEventListener('touchend', handleGlobalEnd);
+    window.addEventListener('touchcancel', handleGlobalEnd);
+
+    return () => {
+      window.removeEventListener('mousemove', handleGlobalMove);
+      window.removeEventListener('mouseup', handleGlobalEnd);
+      window.removeEventListener('touchmove', handleGlobalMove);
+      window.removeEventListener('touchend', handleGlobalEnd);
+      window.removeEventListener('touchcancel', handleGlobalEnd);
+    };
+  }, [updatePos]);
+
+  // Pointer event handlers with pointer capture for modern browsers
+  const onPointerDown = (e) => {
+    isDragging.current = true;
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch (_) {}
+    updatePos(e.clientX);
+  };
+
+  const onPointerMove = (e) => {
+    if (isDragging.current) {
+      updatePos(e.clientX);
+    }
+  };
+
+  const onPointerUp = (e) => {
+    isDragging.current = false;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch (_) {}
+  };
+
   // Keyboard navigation for accessibility
   const onKeyDown = (e) => {
     if (e.key === 'ArrowLeft') {
@@ -38,16 +87,6 @@ export default function BeforeAfterSlider({
       setPos(p => clamp(p + 5, 2, 98));
     }
   };
-
-  // Mouse
-  const onMouseDown = (e) => { isDragging.current = true; updatePos(e.clientX); };
-  const onMouseMove = (e) => { if (isDragging.current) updatePos(e.clientX); };
-  const onMouseUp   = ()  => { isDragging.current = false; };
-
-  // Touch
-  const onTouchStart = (e) => { isDragging.current = true; updatePos(e.touches[0].clientX); };
-  const onTouchMove  = (e) => { if (isDragging.current) updatePos(e.touches[0].clientX); };
-  const onTouchEnd   = ()  => { isDragging.current = false; };
 
   const effectiveBeforeImg = beforeImage || (typeof beforeBg === 'string' && (beforeBg.startsWith('data:') || beforeBg.startsWith('blob:') || beforeBg.startsWith('http') || beforeBg.startsWith('/')) ? beforeBg : null);
   const effectiveAfterImg = afterImage || (typeof afterBg === 'string' && (afterBg.startsWith('data:') || afterBg.startsWith('blob:') || afterBg.startsWith('http') || afterBg.startsWith('/')) ? afterBg : null);
@@ -64,13 +103,12 @@ export default function BeforeAfterSlider({
       onKeyDown={onKeyDown}
       className={`relative overflow-hidden rounded-2xl select-none touch-none focus:outline-none focus:ring-2 focus:ring-forest/40 ${className}`}
       style={{ height, cursor: 'ew-resize' }}
-      onMouseDown={onMouseDown}
-      onMouseMove={onMouseMove}
-      onMouseUp={onMouseUp}
-      onMouseLeave={onMouseUp}
-      onTouchStart={onTouchStart}
-      onTouchMove={onTouchMove}
-      onTouchEnd={onTouchEnd}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={onPointerUp}
+      onPointerCancel={onPointerUp}
+      onMouseDown={(e) => { isDragging.current = true; updatePos(e.clientX); }}
+      onTouchStart={(e) => { isDragging.current = true; updatePos(e.touches[0].clientX); }}
     >
       {/* Before (full width background or image) */}
       {effectiveBeforeImg ? (

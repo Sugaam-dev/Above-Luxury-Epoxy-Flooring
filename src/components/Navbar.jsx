@@ -4,9 +4,9 @@ import { motion, AnimatePresence } from 'framer-motion';
 const NAV_LINKS = [
   { label: 'AI Studio', href: '#ai-studio' },
   { label: 'Gardens',  href: '#landscapes' },
+  { label: 'Commercial', href: '#commercial' },
   { label: 'Surfaces', href: '#surfaces' },
   { label: 'Hypercare',href: '#hypercare' },
-  { label: 'Gallery',  href: '#surfaces' },
   { label: 'Contact',  href: '#contact' },
 ];
 
@@ -122,7 +122,7 @@ export default function Navbar() {
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               transition={{ duration: 0.3 }}
-              className="md:hidden fixed inset-0 top-[72px] bg-black/60 backdrop-blur-sm z-40"
+              className="md:hidden fixed inset-0 top-[72px] bg-black/70 backdrop-blur-sm z-40"
               onClick={() => setOpen(false)}
             />
             {/* Drawer panel */}
